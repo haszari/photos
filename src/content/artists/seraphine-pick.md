@@ -1,0 +1,3 @@
+---
+name: Seraphine Pick
+---
