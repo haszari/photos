@@ -1,1 +1,10 @@
-tags: {}
+tags:
+  # Canonical media tags. Aliases are matched by the importer (and any tag
+  # typed into a manifest) and folded to the key, so a caption keyword or an
+  # Apple Photos keyword does not fork the tag list.
+  paint:
+    aliases:
+      - painting
+    description: Painting, and painted works more generally.
+  sculpture:
+    description: Sculpture and three-dimensional work.
