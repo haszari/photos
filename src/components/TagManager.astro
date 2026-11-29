@@ -1,0 +1,48 @@
+---
+/**
+ * Google Tag Manager container GTM-M2K7L4TM.
+ *
+ * A container id is public (it sits in every page's HTML), so it is the
+ * fallback here; `PUBLIC_GTM_ID` overrides it for forks and previews, and an
+ * empty value emits nothing.
+ *
+ * Rendered in two parts because GTM wants them apart: the bootstrap and
+ * loader in the head, the noscript iframe as the first thing in the body.
+ * Page views are left to GTM's history-change tracking, which covers the
+ * client router's pushState navigations, so nothing is pushed from the app.
+ */
+interface Props {
+	part?: 'head' | 'noscript';
+}
+
+const FALLBACK_ID = 'GTM-M2K7L4TM';
+const GTM_ID = ((import.meta.env.PUBLIC_GTM_ID ?? '').trim() || FALLBACK_ID).trim();
+
+const { part = 'head' } = Astro.props;
+---
+
+{
+	GTM_ID && part === 'head' && (
+		<>
+			{/* Container bootstrap has to run before gtm.js, which is async. */}
+			<script is:inline define:vars={{ GTM_ID }}>
+				window.dataLayer = window.dataLayer || [];
+				window.dataLayer.push({ 'gtm.start': new Date().getTime(), event: 'gtm.js' });
+			</script>
+			<script is:inline async src={`https://www.googletagmanager.com/gtm.js?id=${GTM_ID}`} />
+		</>
+	)
+}
+{
+	GTM_ID && part === 'noscript' && (
+		<noscript>
+			<iframe
+				src={`https://www.googletagmanager.com/ns.html?id=${GTM_ID}`}
+				height="0"
+				width="0"
+				style="display:none;visibility:hidden"
+				title="Google Tag Manager"
+			/>
+		</noscript>
+	)
+}
