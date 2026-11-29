@@ -130,12 +130,40 @@ export function parseDatestamp(value) {
 	return Number.isNaN(date.getTime()) ? undefined : date;
 }
 
-/** Apple captions read `Artist | Artist`; split into the names. */
+/**
+ * Split an Apple caption into artist names.
+ *
+ * Captions are hand-typed, so they separate names with `|`, `;`, a comma or a
+ * line break, and often add where the work was in the shot — `A (fg); B (bg)`,
+ * `A (br); B (t)`. A trailing parenthetical joined by `&` or `and` is a second
+ * artist too (`Louise Pōtiki Bryant (& Paddy Free)`), while any other
+ * parenthetical is left alone so `Name (nickname)` stays one artist.
+ */
 export function captionSegments(captionText) {
-	return (captionText ?? '')
-		.split('|')
-		.map((part) => part.trim())
-		.filter(Boolean);
+	const POSITION =
+		/\s*\((?:fg|bg|br|bl|tl|tr|t|b|l|r|c|left|right|top|bottom|centre|center|mid|foreground|background)\)\.?$/i;
+	const SEPARATOR = /[|;,\n]+|\s+&\s+|\s+and\s+/i;
+	const CONJUNCT = /^(.*?)\s*\(\s*(?:&|and)\s+([^()]+)\)$/i;
+	const LEADING = /^[&-]\s*/;
+
+	const names = [];
+	const visit = (text, depth) => {
+		if (depth > 4) return;
+		for (const part of text.split(SEPARATOR)) {
+			const trimmed = part.trim();
+			if (!trimmed) continue;
+			const conjunct = CONJUNCT.exec(trimmed);
+			if (conjunct) {
+				visit(conjunct[1], depth + 1);
+				visit(conjunct[2], depth + 1);
+				continue;
+			}
+			const cleaned = trimmed.replace(LEADING, '').replace(POSITION, '').trim();
+			if (cleaned) names.push(cleaned);
+		}
+	};
+	visit(captionText ?? '', 0);
+	return names;
 }
 
 export async function hashFile(file) {
