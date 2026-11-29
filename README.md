@@ -132,7 +132,17 @@ photos:
 
 - `location` and each exhibition are a name, or an object whose extra keys
   mirror the record's frontmatter — `links`, dates, address and so on. Those
-  fields land on the record when it is created.
+  fields land on the record when it is created, and fill gaps on a record that
+  already exists. A re-run never overwrites a field the record already has, so
+  links and notes added by hand to the markdown are safe.
+- `links`, `address`, `city`, `country` and `featuredPhoto` may also sit at the
+  top of the manifest next to a plain `location:` name; the importer folds them
+  into the location object when it rewrites the file.
+- Anything else you add to the manifest is left alone — the importer only
+  rewrites the keys it owns.
+- Anything it does drop is echoed in the run's warnings, e.g. `dropped
+  top-level links (not a URL with a scheme: thesuter.org.nz)` or `dropped
+  exhibitions (empty)`, so nothing disappears from the file silently.
 - `tags` and each exhibition's `tags` are added to the photos of that
   visit/show. Tags live only on photos, never on records.
 - A close-match typo is corrected, an unmatched name becomes a new record.

@@ -147,6 +147,8 @@ const plan = {
 	sidecars: [],
 	sidecarUpdates: [],
 	entities: [],
+	/** Existing records gaining manifest keys they do not have yet. */
+	entityUpdates: [],
 	skipped: [],
 	warnings: [],
 };
@@ -193,11 +195,69 @@ async function ask(question) {
 const interactive = !options.apply && Boolean(process.stdin.isTTY);
 const KIND_PATH = { locations: 'locations', artists: 'artists', works: 'works', exhibitions: 'exhibitions' };
 
+/**
+ * Record fields that may be written at the top of a manifest next to a plain
+ * `location:` name, e.g. `links` under `location: The Suter Art Gallery`.
+ * They are folded into the location object when the manifest is saved.
+ */
+const TOP_LEVEL_RECORD_FIELDS = ['links', 'address', 'city', 'country', 'featuredPhoto'];
+
+/**
+ * What each record field must look like, mirroring the Astro schema in
+ * `src/lib/schema.ts`. A manifest value that fails here would break the build
+ * later, so the importer drops it and says so instead of passing it through.
+ * Returns a reason when the value is invalid, `undefined` when it is fine.
+ */
+const RECORD_FIELD_CHECKS = {
+	links(value) {
+		const urls = Array.isArray(value) ? value : [value];
+		const bad = urls.filter((url) => typeof url !== 'string' || !isUrl(url));
+		return bad.length > 0 ? `not a URL with a scheme: ${bad.join(', ')}` : undefined;
+	},
+	address: (value) => (typeof value === 'string' && value.trim() ? undefined : 'not a string'),
+	city: (value) => (typeof value === 'string' && value.trim() ? undefined : 'not a string'),
+	country: (value) =>
+		typeof value === 'string' && /^[A-Z]{2}$/.test(value)
+			? undefined
+			: 'not an uppercase ISO country code, e.g. NZ',
+	featuredPhoto: (value) => (typeof value === 'string' ? undefined : 'not a string'),
+};
+
+function isUrl(value) {
+	try {
+		new URL(value);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Pick the record fields out of `source`, keeping only usable values.
+ * Rejected keys are handed to `onInvalid` so the caller can name them and
+ * remove them from the manifest rather than silently ignoring them.
+ */
+function recordFields(source, keys, onInvalid) {
+	const fields = {};
+	for (const key of keys) {
+		const value = source[key];
+		if (value === undefined) continue;
+		const problem = RECORD_FIELD_CHECKS[key]?.(value);
+		if (problem) {
+			onInvalid(key, problem);
+			continue;
+		}
+		fields[key] = value;
+	}
+	return fields;
+}
+
 /** Written above every manifest so the editable shape is self-documenting. */
 const MANIFEST_HEADER = [
 	'# One visit: one location, one date.',
 	'# location: a name, or { name, links, ...record fields }',
-	'# exhibitions: names, or { name, tags, url, links, ... }',
+	'# top-level links, address, city, country, featuredPhoto belong to the location',
+	'# exhibitions: names, or { name, tags, links, ... }',
 	'# photos.<file>: { exhibition, artists, works, tags, alt, note, takenAt }',
 	'',
 ].join('\n');
@@ -212,11 +272,11 @@ async function resolveNamed(kind, records, name, extra = {}) {
 async function matchOrCreate(kind, records, name, extra = {}) {
 	if (!name) return undefined;
 	const result = matchRecord(records, name);
-	if (result.exact) return { id: result.exact.id, created: false };
+	if (result.exact) return reuse(result.exact, extra);
 	if (result.close) {
 		if (result.close.length === 1) {
 			console.log(`  ${name} → ${result.close[0].id}`);
-			return { id: result.close[0].id, created: false };
+			return reuse(result.close[0], extra);
 		}
 		if (interactive) {
 			console.log(`  Ambiguous "${name}":`);
@@ -227,7 +287,7 @@ async function matchOrCreate(kind, records, name, extra = {}) {
 			const trimmed = answer.trim();
 			const number = Number.parseInt(trimmed, 10);
 			if (Number.isInteger(number) && result.close[number - 1]) {
-				return { id: result.close[number - 1].id, created: false };
+				return reuse(result.close[number - 1], extra);
 			}
 			if (/^c/i.test(trimmed)) return createNamed(kind, records, name, extra);
 			if (trimmed) return matchOrCreate(kind, records, trimmed, extra);
@@ -238,10 +298,33 @@ async function matchOrCreate(kind, records, name, extra = {}) {
 	return createNamed(kind, records, name, extra);
 }
 
+/**
+ * Reuse an existing record, filling in only the manifest keys it is missing.
+ *
+ * Keys already on the record win: a `links` list (or anything else) added by
+ * hand to the markdown is never overwritten by a re-run. New keys are appended
+ * to the existing frontmatter rather than reserialised, so comments, ordering
+ * and hand formatting survive.
+ */
+function reuse(record, extra = {}) {
+	const added = {};
+	for (const [key, value] of Object.entries(extra)) {
+		if (value === undefined || value === null || value === '') continue;
+		if (record.data?.[key] !== undefined) continue;
+		added[key] = value;
+	}
+	if (Object.keys(added).length > 0 && record.file) {
+		const existing = plan.entityUpdates.find((update) => update.file === record.file);
+		if (existing) Object.assign(existing.added, added);
+		else plan.entityUpdates.push({ file: record.file, added });
+	}
+	return { id: record.id, created: false };
+}
+
 function createNamed(kind, records, name, extra = {}) {
 	const id = slugify(name);
 	const existing = records.find((record) => record.id === id);
-	if (existing) return { id: existing.id, created: false };
+	if (existing) return reuse(existing, extra);
 	records.push({ id, data: { name, ...extra } });
 	plan.entities.push(`${KIND_PATH[kind]}/${id}.md`);
 	return { id, created: true };
@@ -275,7 +358,20 @@ async function importFolder(folder) {
 	// --- Location (required) -------------------------------------------------
 	const locationRef = recordRef(manifest.location);
 	let locationName = locationRef.name || undefined;
-	const locationExtra = locationRef.extra;
+	const manifestLabel = path.relative(ROOT, manifestPath);
+	/** Top-level keys dropped as invalid, and so removed on save. */
+	const droppedKeys = new Set();
+
+	// Record fields written at the top of the manifest belong to the location.
+	// The nested object wins, so an explicit `location: { links: ... }` is kept.
+	const topLevelExtras = recordFields(manifest, TOP_LEVEL_RECORD_FIELDS, (key, problem) => {
+		plan.warnings.push(`${manifestLabel}: dropped top-level ${key} (${problem})`);
+		droppedKeys.add(key);
+	});
+	const nestedExtras = recordFields(locationRef.extra, Object.keys(locationRef.extra), (key, problem) => {
+		plan.warnings.push(`${manifestLabel}: dropped location ${key} (${problem})`);
+	});
+	const locationExtra = { ...topLevelExtras, ...nestedExtras };
 	if (interactive) {
 		const answer = await ask(`Location${locationName ? ` (${locationName})` : ''}: `);
 		if (answer.trim()) locationName = answer.trim();
@@ -290,7 +386,12 @@ async function importFolder(folder) {
 	const rawExhibitions = Array.isArray(manifest.exhibitions) ? manifest.exhibitions : [];
 	let exhibitionEntries = rawExhibitions.map((entry) => {
 		const ref = recordRef(entry);
-		return { name: ref.name, tags: ref.tags, extra: ref.extra };
+		// Same check as the location: a bad `links` on a show would break the
+		// build, so it is dropped here and named in the warnings.
+		const extra = recordFields(ref.extra, Object.keys(ref.extra), (key, problem) => {
+			plan.warnings.push(`${manifestLabel}: dropped ${ref.name} ${key} (${problem})`);
+		});
+		return { name: ref.name, tags: ref.tags, extra };
 	});
 	if (interactive) {
 		const existing = exhibitionEntries.map((entry) => entry.name).join(', ');
@@ -298,7 +399,11 @@ async function importFolder(folder) {
 			`Exhibitions, comma-separated${existing ? ` (${existing})` : ''} (blank for none): `,
 		);
 		if (answer.trim()) {
-			exhibitionEntries = splitList(answer).map((name) => ({ name, tags: [], extra: {} }));
+			// Typed names replace the list, but keep each entry's own fields.
+			const known = new Map(exhibitionEntries.map((entry) => [normalizeTag(entry.name), entry]));
+			exhibitionEntries = splitList(answer).map(
+				(name) => known.get(normalizeTag(name)) ?? { name, tags: [], extra: {} },
+			);
 		}
 	}
 
@@ -329,7 +434,10 @@ async function importFolder(folder) {
 	);
 
 	// --- Save the completed manifest -----------------------------------------
+	// Start from what is on disk so hand-written keys the importer does not know
+	// about survive a re-run; only the keys it owns are rewritten.
 	const nextManifest = compact({
+		...manifest,
 		location: locationName
 			? Object.keys(locationExtra).length > 0
 				? { name: locationName, ...locationExtra }
@@ -349,6 +457,27 @@ async function importFolder(folder) {
 		tags: folderTags.length > 0 ? folderTags : undefined,
 		photos: manifestPhotos,
 	});
+	// Folded into the location object above; leaving copies at the top would
+	// save the same link twice. Invalid top-level fields go whether or not there
+	// is a location, since they were already reported when they were rejected.
+	if (locationName && Object.keys(locationExtra).length > 0) {
+		for (const key of TOP_LEVEL_RECORD_FIELDS) delete nextManifest[key];
+	}
+	for (const key of droppedKeys) delete nextManifest[key];
+
+	// Say what the save removes, so a hand-written key never vanishes quietly.
+	for (const key of Object.keys(manifest)) {
+		if (droppedKeys.has(key)) continue;
+		if (nextManifest[key] !== undefined) continue;
+		if (key === 'location' && locationName) continue;
+		// Folded into the location object above, not removed.
+		if (locationName && locationExtra[key] !== undefined) continue;
+		const value = manifest[key];
+		const why = value == null || value === '' || (typeof value === 'object' && Object.keys(value).length === 0)
+			? 'empty'
+			: 'not used by the importer';
+		plan.warnings.push(`${manifestLabel}: dropped ${key} (${why})`);
+	}
 	if (options.save && Object.keys(nextManifest).length > 0) {
 		const yaml = stringifyYaml(nextManifest);
 		if (options.preview) {
@@ -657,6 +786,7 @@ const details = [
 	...plan.entities.map((entity) => `  ${entity}`),
 	...plan.sidecars.map((sidecar) => `  ${path.relative(ROOT, sidecar.file)}`),
 	...plan.sidecarUpdates.map((update) => `  ${path.relative(ROOT, update.file)} (update)`),
+	...plan.entityUpdates.map((update) => `  ${path.relative(ROOT, update.file)} (update)`),
 	...plan.skipped.map((skipped) => `  ${skipped}`),
 	...plan.warnings.map((warning) => `  ! ${warning}`),
 ];
@@ -693,6 +823,7 @@ const hasWork =
 	plan.imageUpdates.length > 0 ||
 	plan.sidecars.length > 0 ||
 	plan.sidecarUpdates.length > 0 ||
+	plan.entityUpdates.length > 0 ||
 	plan.entities.length > 0;
 
 if (!hasWork) {
@@ -753,6 +884,21 @@ for (const entity of plan.entities) {
 	await writeFile(file, `---\n${frontmatter}\n---\n`, { flag: 'wx' }).catch((error) => {
 		if (error.code !== 'EEXIST') throw error;
 	});
+}
+
+// Missing keys are appended to the existing frontmatter, so hand-added fields,
+// comments and formatting in a record's markdown are left untouched.
+for (const update of plan.entityUpdates) {
+	const contents = await readFile(update.file, 'utf8');
+	const yaml = stringifyYaml(update.added).trimEnd();
+	const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(contents);
+	if (!match) {
+		plan.warnings.push(`no frontmatter to extend: ${path.relative(ROOT, update.file)}`);
+		continue;
+	}
+	const existing = match[1].trimEnd();
+	const frontmatter = existing ? `${existing}\n${yaml}` : yaml;
+	await writeFile(update.file, `---\n${frontmatter}\n---${contents.slice(match[0].length)}`);
 }
 
 

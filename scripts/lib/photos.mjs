@@ -194,7 +194,11 @@ export async function scanMedia(file) {
 		return info;
 	}
 	try {
-		const exif = await exifr.parse(file, {
+		// Hand exifr a Buffer, never a path: given a path it opens its own file
+		// handle and can leak it ("FileHandle object was closed during garbage
+		// collection") when a read ends early. `readFile` always closes.
+		const buffer = await readFile(file);
+		const exif = await exifr.parse(buffer, {
 			xmp: true,
 			iptc: true,
 			exif: true,
