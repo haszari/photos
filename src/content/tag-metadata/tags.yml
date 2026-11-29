@@ -8,3 +8,7 @@ tags:
     description: Painting, and painted works more generally.
   sculpture:
     description: Sculpture and three-dimensional work.
+  motion:
+    aliases:
+      - animation
+    description: Moving image, animation and video work.
